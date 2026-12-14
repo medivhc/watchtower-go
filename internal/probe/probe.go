@@ -1,80 +1,96 @@
+// Package probe 实现 HTTP 健康探测与“连续 N 次失败”计数。
 package probe
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"time"
-
-	"github.com/medivhc/watchtower-go/internal/registry"
 )
 
+// Result 是一次健康探测的结果。
 type Result struct {
-	Name      string    `json:"name"`
-	BaseURL   string    `json:"base_url"`
-	OK        bool      `json:"ok"`
-	Status    string    `json:"status,omitempty"`
-	Version   string    `json:"version,omitempty"`
-	LatencyMS float64   `json:"latency_ms"`
-	Error     string    `json:"error,omitempty"`
-	CheckedAt time.Time `json:"checked_at"`
+	OK         bool
+	StatusCode int
+	Error      string
+	Latency    time.Duration
 }
 
+// Prober 用 HTTP GET 探测健康检查地址。
 type Prober struct {
 	Client *http.Client
+	// ExpectStatus 是判定成功的状态码，默认 200。
+	ExpectStatus int
 }
 
+// New 创建一个带超时的 Prober。
 func New(timeout time.Duration) *Prober {
 	if timeout <= 0 {
-		timeout = 2 * time.Second
+		timeout = 5 * time.Second
 	}
-	return &Prober{Client: &http.Client{Timeout: timeout}}
+	return &Prober{
+		Client:       &http.Client{Timeout: timeout},
+		ExpectStatus: http.StatusOK,
+	}
 }
 
-func (p *Prober) Probe(ctx context.Context, svc registry.Service) Result {
-	res := Result{Name: svc.Name, BaseURL: svc.BaseURL, CheckedAt: time.Now().UTC()}
+// Probe 执行一次 GET 探测。只有状态码符合预期才算成功。
+func (p *Prober) Probe(ctx context.Context, rawURL string) Result {
 	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, svc.BaseURL+svc.HealthPath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		res.Error = err.Error()
-		res.LatencyMS = sinceMS(start)
-		return res
+		return Result{Error: fmt.Sprintf("构造请求: %v", err), Latency: time.Since(start)}
 	}
 	resp, err := p.Client.Do(req)
 	if err != nil {
-		res.Error = err.Error()
-		res.LatencyMS = sinceMS(start)
-		return res
+		return Result{Error: err.Error(), Latency: time.Since(start)}
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	res.LatencyMS = sinceMS(start)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		res.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
-		return res
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	latency := time.Since(start)
+
+	want := p.ExpectStatus
+	if want == 0 {
+		want = http.StatusOK
 	}
-	var h struct {
-		OK      *bool  `json:"ok"`
-		Status  string `json:"status"`
-		Version string `json:"version"`
-	}
-	if err := json.Unmarshal(body, &h); err != nil {
-		res.Error = "invalid health JSON: " + err.Error()
-		return res
-	}
-	res.Version = h.Version
-	res.Status = h.Status
-	res.OK = (h.OK == nil || *h.OK) && (h.Status == "" || h.Status == "ok")
-	if !res.OK {
-		if h.Status != "" {
-			res.Error = "status=" + h.Status
-		} else {
-			res.Error = "health reported not ok"
+	if resp.StatusCode != want {
+		return Result{
+			StatusCode: resp.StatusCode,
+			Error:      fmt.Sprintf("状态码 %d，期望 %d", resp.StatusCode, want),
+			Latency:    latency,
 		}
 	}
-	return res
+	return Result{OK: true, StatusCode: resp.StatusCode, Latency: latency}
 }
 
-func sinceMS(t time.Time) float64 { return float64(time.Since(t).Microseconds()) / 1000 }
+// Threshold 是每个服务独立的连续失败计数器。
+// Observe 在失败次数“首次达到”阈值时返回 true，用于只触发一次重派。
+type Threshold struct {
+	limit    int
+	failures int
+}
+
+// NewThreshold 创建阈值计数器，limit < 1 时按 1 处理。
+func NewThreshold(limit int) *Threshold {
+	if limit < 1 {
+		limit = 1
+	}
+	return &Threshold{limit: limit}
+}
+
+// Observe 记录一次探测结果，返回本次是否首次达到失败阈值。
+func (t *Threshold) Observe(ok bool) bool {
+	if ok {
+		t.failures = 0
+		return false
+	}
+	t.failures++
+	return t.failures == t.limit
+}
+
+// Failures 返回当前连续失败次数。
+func (t *Threshold) Failures() int { return t.failures }
+
+// Limit 返回阈值。
+func (t *Threshold) Limit() int { return t.limit }
